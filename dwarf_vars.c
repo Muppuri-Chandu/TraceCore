@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include <ctype.h>
 #include "dwarf_vars.h"
 #include <dwarf.h>
 #include <elfutils/libdw.h>
@@ -2443,3 +2444,173 @@ if (!target_array) {
     }
     close_context(fd, dbg, scopes);
 }
+
+/* Write an integer without modifying neighbouring bytes. */
+static int write_tracee_int(pid_t pid,
+                            unsigned long long address,
+                            int value)
+{
+    unsigned long long aligned;
+    size_t offset;
+    long word;
+
+    aligned = address - (address % sizeof(long));
+    offset = address - aligned;
+
+    /* This version supports integers within one machine word. */
+    if (offset + sizeof(int) > sizeof(long))
+    {
+        errno = EINVAL;
+        return -1;
+    }
+
+    errno = 0;
+
+    word = ptrace(PTRACE_PEEKDATA,
+                  pid,
+                  (void *)(uintptr_t)aligned,
+                  NULL);
+
+    if (word == -1 && errno != 0)
+        return -1;
+
+    /* Replace only the bytes belonging to the integer. */
+    memcpy((unsigned char *)&word + offset,
+           &value,
+           sizeof(value));
+
+    if (ptrace(PTRACE_POKEDATA,
+               pid,
+               (void *)(uintptr_t)aligned,
+               (void *)(uintptr_t)(unsigned long)word) == -1)
+    {
+        return -1;
+    }
+
+    return 0;
+}
+
+void dwarf_set_variable(const char *program,
+                        pid_t pid,
+                        const char *expression)
+{
+    char name[256];
+    int pos = 0;
+    char *end;
+    long value;
+
+    /* Extract variable name and assignment operator. */
+    if (sscanf(expression,
+               " %255[a-zA-Z0-9_] = %n",
+               name, &pos) != 1 ||
+        pos == 0 ||
+        (!isalpha((unsigned char)name[0]) &&
+         name[0] != '_'))
+    {
+        printf("Usage: set var NAME = VALUE\n");
+        return;
+    }
+
+    /* Extract the new integer value. */
+    errno = 0;
+    value = strtol(expression + pos, &end, 0);
+
+    if (end == expression + pos ||
+        errno != 0 ||
+        value < INT_MIN ||
+        value > INT_MAX)
+    {
+        printf("MiniGDB: Invalid integer value.\n");
+        return;
+    }
+
+    while (isspace((unsigned char)*end))
+        end++;
+
+    if (*end != '\0')
+    {
+        printf("MiniGDB: Invalid assignment.\n");
+        return;
+    }
+
+    int fd;
+    Dwarf *dbg;
+    Dwarf_Die cu, *scopes = NULL;
+    int nscopes;
+    Dwarf_Addr pc;
+    unsigned long long bias;
+    struct user_regs_struct regs;
+
+    /* Obtain the current DWARF scope. */
+    if (find_context(program, pid, &fd, &dbg, &cu,
+                     &scopes, &nscopes, &pc,
+                     &bias, &regs) == -1)
+    {
+        printf("MiniGDB: Cannot locate DWARF scope.\n");
+        return;
+    }
+
+    Var v;
+
+    /* Find the variable in the current scope. */
+    if (find_variable(pid, scopes, nscopes,
+                      pc, bias, &regs,
+                      name, 0, &v) == -1)
+    {
+        printf("MiniGDB: Variable '%s' not found.\n", name);
+        goto cleanup;
+    }
+
+    Dwarf_Attribute attr;
+    Dwarf_Die declared_type;
+    Dwarf_Word encoding;
+
+    /* Restrict this implementation to plain signed integers. */
+    if (!v.is_address ||
+        v.is_pointer ||
+        v.is_array ||
+        v.size != sizeof(int) ||
+        !dwarf_attr(&v.die, DW_AT_type, &attr) ||
+        !dwarf_formref_die(&attr, &declared_type) ||
+        dwarf_tag(&declared_type) != DW_TAG_base_type ||
+        !dwarf_attr(&declared_type, DW_AT_encoding, &attr) ||
+        dwarf_formudata(&attr, &encoding) != 0 ||
+        encoding != DW_ATE_signed)
+    {
+        printf("MiniGDB: Only ordinary memory-resident int "
+               "variables are supported.\n");
+
+        goto cleanup;
+    }
+
+    /* Reject complex or unsupported DWARF locations. */
+    Dwarf_Op *ops = NULL;
+    size_t nops = 0;
+
+    if (!dwarf_attr(&v.die, DW_AT_location, &attr) ||
+        dwarf_getlocation(&attr, &ops, &nops) != 0 ||
+        nops != 1 ||
+        (ops[0].atom != DW_OP_fbreg &&
+         ops[0].atom != DW_OP_addr))
+    {
+        printf("MiniGDB: Unsupported variable location.\n");
+        goto cleanup;
+    }
+
+    /* Modify the target process memory. */
+    if (write_tracee_int(pid, v.address, (int)value) == -1)
+    {
+        perror("MiniGDB: Memory write failed");
+        goto cleanup;
+    }
+
+    printf("MiniGDB: %s updated successfully.\n", name);
+
+    /* Display the updated value. */
+    dwarf_print_expression(program, pid, name);
+
+cleanup:
+    close_context(fd, dbg, scopes);
+}
+
+

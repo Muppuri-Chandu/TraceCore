@@ -1,3 +1,4 @@
+#include <ctype.h>
 #include <elf.h>
 #include <sys/user.h>
 #include <stdio.h>
@@ -11,7 +12,7 @@
 #include <errno.h>
 #include <capstone/capstone.h>
 #include <capstone/x86.h>
-#include <ctype.h>
+
 #include <limits.h>
 #include "dwarf_vars.h"
 
@@ -48,6 +49,8 @@ typedef struct Breakpoint
 
     int enabled;
 	int installed;
+	int temporary;
+	unsigned long long hit_count;
     struct Breakpoint *next;
 
 } Breakpoint;
@@ -180,6 +183,8 @@ void show_registers(pid_t pid)
     printf("RBX = 0x%llx\n", (unsigned long long)regs.rbx);
     printf("RCX = 0x%llx\n", (unsigned long long)regs.rcx);
     printf("RDX = 0x%llx\n", (unsigned long long)regs.rdx);
+    printf("RSI = 0x%llx\n", (unsigned long long)regs.rsi);
+    printf("RDI = 0x%llx\n", (unsigned long long)regs.rdi);
 
     printf("========================\n");
 }
@@ -1022,12 +1027,17 @@ int remove_temporary_breakpoint(pid_t pid)
 
 void set_breakpoint(pid_t pid,
                     unsigned long long address,
-                    const char *symbol)
+                    const char *symbol,int temporary)
 {
     // Check for duplicate breakpoint
     Breakpoint *temp = breakpoints;
 
     while (temp != NULL) {
+	 if (temp->address == address)
+{
+    printf("MiniGDB: Breakpoint already exists at this address.\n");
+    return;
+}   
 	if ((symbol != NULL &&
       temp->is_symbol &&
       strcmp(temp->symbol, symbol) == 0) ||
@@ -1055,14 +1065,13 @@ void set_breakpoint(pid_t pid,
     // Initialize breakpoint information
 	new_bp->address = address;
 
-/* Runtime values will be populated by install_breakpoint() */
-new_bp->aligned_address = 0;
-new_bp->original_word = 0;
+  /* Runtime values will be populated by install_breakpoint() */	new_bp->aligned_address = 0;
+	new_bp->original_word = 0;
 
-new_bp->requested_address = address;
-if (symbol != NULL) {
-    new_bp->symbol = strdup(symbol);
-    new_bp->is_symbol = 1;
+	new_bp->requested_address = address;
+	if (symbol != NULL) {
+        new_bp->symbol = strdup(symbol);
+        new_bp->is_symbol = 1;
 
     if (new_bp->symbol == NULL) {
         perror("strdup");
@@ -1077,6 +1086,8 @@ else {
 
 new_bp->enabled = 1;
 new_bp->installed = 0;
+new_bp->temporary = temporary;
+new_bp->hit_count = 0;
 new_bp->next = NULL;
 
 // Install INT3 instruction
@@ -1100,8 +1111,9 @@ else {
     temp->next = new_bp;
 }
 
-printf("MiniGDB: Breakpoint inserted at 0x%llx\n", address);
-
+printf("MiniGDB: %s inserted at 0x%llx\n",
+       temporary ? "Temporary breakpoint" : "Breakpoint",
+       address);
 }
 
 
@@ -1182,10 +1194,11 @@ static int handle_breakpoint(pid_t pid)
     if (bp == NULL) {
         return 0;
     }
+    bp->hit_count++;
 
-    printf("\nMiniGDB: Breakpoint hit at 0x%llx\n",
-           bp->address);
-
+	printf("\nMiniGDB: Breakpoint hit at 0x%llx "
+       "(Hit count: %llu)\n",
+       bp->address, bp->hit_count);
     unsigned int offset =
         bp->address - bp->aligned_address;
 
@@ -1232,7 +1245,25 @@ static int handle_breakpoint(pid_t pid)
         perror("PTRACE_SETREGS");
         return -1;
     }
+	/* Automatically delete a temporary breakpoint */
+if (bp->temporary)
+{
+    Breakpoint **link = &breakpoints;
 
+    while (*link != NULL && *link != bp)
+        link = &(*link)->next;
+
+    if (*link == bp)
+        *link = bp->next;
+
+    printf("MiniGDB: Temporary breakpoint hit "
+           "and removed at 0x%llx\n", bp->address);
+
+    free(bp->symbol);
+    free(bp);
+
+    return 1;
+}
     // Execute the original instruction once
     if (ptrace(PTRACE_SINGLESTEP, pid, NULL, NULL) == -1) {
         perror("PTRACE_SINGLESTEP");
@@ -1293,9 +1324,8 @@ void show_breakpoints(void)
     }
 
     printf("\n========== BREAKPOINTS ==========\n");
-    printf("%-10s %-20s %-25s\n",
-           "Number", "Address", "Status");
-
+    printf("%-8s %-20s %-25s %-12s %-10s\n",
+       "Number", "Address", "Status", "Type", "Hits");
     int count = 1;
 
     while (temp != NULL) {
@@ -1311,12 +1341,12 @@ void show_breakpoints(void)
         else {
             status = "Enabled (Not installed)";
         }
-
-        printf("%-10d 0x%-18llx %-25s\n",
-               count,
-               temp->address,
-               status);
-
+	printf("%-8d 0x%-18llx %-25s %-12s %-10llu\n",
+       count,
+       temp->address,
+       status,
+       temp->temporary ? "Temporary" : "Permanent",
+       temp->hit_count);
         temp = temp->next;
         count++;
     }
@@ -2316,7 +2346,7 @@ static void show_current_source(const char *program, pid_t pid)
 }
 
 static void set_source_breakpoint(const char *program, pid_t pid,
-                                  const char *specification)
+                                  const char *specification,int temporary)
 {
     char copy[PATH_MAX];
     snprintf(copy, sizeof(copy), "%s", specification);
@@ -2363,7 +2393,7 @@ static void set_source_breakpoint(const char *program, pid_t pid,
 
     printf("MiniGDB: %s:%ld resolved to 0x%llx\n",
            copy, line, runtime);
-    set_breakpoint(pid, runtime, NULL);
+    set_breakpoint(pid, runtime, NULL,temporary);
 }
 
 
@@ -2567,15 +2597,305 @@ static int finish_command(pid_t pid)
 
 /* ---------------- END SOURCE / DWARF HELPERS ---------------- */
 
+/* Convert short commands into full commands */
+static void expand_alias(char *command, size_t size)
+{
+    struct
+    {
+        const char *alias;
+        const char *full;
+    } aliases[] = {
+        {"b",      "break"},
+        {"c",      "continue"},
+        {"r",      "run"},
+        {"s",      "step"},
+        {"n",      "next"},
+        {"si",     "stepi"},
+        {"ni",     "nexti"},
+        {"fin",    "finish"},
+        {"p",      "print"},
+        {"l",      "list"},
+        {"d",      "delete"},
+        {"i b",    "info breakpoints"},
+        {"i r",    "info registers"},
+        {"i lo",   "info locals"},
+        {"i args", "info args"},
+        {"disas",  "disassemble"},
+        {"f",      "frame"},
+	{"disp",   "display"},
+    	{"undisp", "undisplay"},
+   	{"i disp", "info display"},
+	{"tb", "tbreak"},
+        {"h",      "help"},
+        {"q",      "quit"}
+    };
+
+    char temp[512];
+    size_t i, len;
+
+    for (i = 0; i < sizeof(aliases) / sizeof(aliases[0]); i++)
+    {
+        len = strlen(aliases[i].alias);
+
+        if (strncmp(command, aliases[i].alias, len) == 0 &&
+            (command[len] == '\0' || command[len] == ' '))
+        {
+            int ret = snprintf(temp, sizeof(temp), "%s%s",
+                               aliases[i].full, command + len);
+
+            if (ret < 0 || (size_t)ret >= sizeof(temp) ||
+                (size_t)ret >= size)
+            {
+                printf("MiniGDB: Command too long\n");
+                return;
+            }
+
+            strcpy(command, temp);
+            return;
+        }
+    }
+}
+
+#define MAX_DISPLAYS 16
+#define MAX_EXPRESSION 256
+
+static char display_expr[MAX_DISPLAYS][MAX_EXPRESSION];
+
+/* Register a new display expression */
+static void add_display(const char *program, pid_t pid,
+                        const char *expr)
+{
+    if (*expr == '\0' || strlen(expr) >= MAX_EXPRESSION)
+    {
+        printf("Invalid display expression\n");
+        return;
+    }
+
+    for (int i = 0; i < MAX_DISPLAYS; i++)
+    {
+        if (display_expr[i][0] == '\0')
+        {
+            strcpy(display_expr[i], expr);
+
+            printf("%d: ", i + 1);
+            dwarf_print_expression(program, pid, expr);
+
+            return;
+        }
+    }
+
+    printf("MiniGDB: Display list is full.\n");
+}
+
+/* Remove a display expression */
+static void remove_display(int number)
+{
+    if (number < 1 || number > MAX_DISPLAYS ||
+        display_expr[number - 1][0] == '\0')
+    {
+        printf("MiniGDB: Invalid display number.\n");
+        return;
+    }
+
+    display_expr[number - 1][0] = '\0';
+
+    printf("MiniGDB: Display %d removed.\n", number);
+}
+
+/* List registered display expressions */
+static void info_display(void)
+{
+    int found = 0;
+
+    printf("\n===== AUTO DISPLAY LIST =====\n");
+    printf("Number\tExpression\n");
+
+    for (int i = 0; i < MAX_DISPLAYS; i++)
+    {
+        if (display_expr[i][0] != '\0')
+        {
+            printf("%d\t%s\n", i + 1, display_expr[i]);
+            found = 1;
+        }
+    }
+
+    if (!found)
+        printf("No display expressions registered.\n");
+
+    printf("=============================\n");
+}
+
+/* Evaluate all registered expressions */
+static void show_displays(const char *program, pid_t pid)
+{
+    for (int i = 0; i < MAX_DISPLAYS; i++)
+    {
+        if (display_expr[i][0] != '\0')
+        {
+            printf("%d: ", i + 1);
+
+            dwarf_print_expression(program, pid,
+                                   display_expr[i]);
+        }
+    }
+}
+/* Terminate the target and preserve breakpoint definitions */
+static int terminate_target(pid_t pid)
+{
+    int status;
+    pid_t ret;
+
+    /* Verify that the target is still our child */
+    do {
+        ret = waitpid(pid, &status, WNOHANG);
+    } while (ret == -1 && errno == EINTR);
+
+    if (ret == -1)
+    {
+        if (errno != ECHILD)
+        {
+            perror("waitpid");
+            return -1;
+        }
+    }
+    else if (ret == 0 ||
+             (!WIFEXITED(status) && !WIFSIGNALED(status)))
+    {
+        if (kill(pid, SIGKILL) == -1 && errno != ESRCH)
+        {
+            perror("kill");
+            return -1;
+        }
+
+        do
+        {
+            do {
+                ret = waitpid(pid, &status, 0);
+            } while (ret == -1 && errno == EINTR);
+
+            if (ret == -1)
+            {
+                if (errno == ECHILD)
+                    break;
+
+                perror("waitpid");
+                return -1;
+            }
+        }
+        while (!WIFEXITED(status) && !WIFSIGNALED(status));
+    }
+
+    /* Reset the old process information */
+    memset(&temp_bp, 0, sizeof(temp_bp));
+
+    mark_breakpoints_uninstalled();
+    invalidate_frames();
+
+    printf("MiniGDB: Target process terminated.\n");
+
+    return 0;
+}
+/* Modify CPU register values */
+static void set_register(pid_t pid, const char *expression)
+{
+    struct user_regs_struct regs;
+
+    char name[16];
+    char *end;
+    int pos = 0;
+
+    unsigned long long value;
+    unsigned long long *reg = NULL;
+
+    /* Extract register name */
+    if (sscanf(expression,
+               " $%15[a-zA-Z0-9] = %n",
+               name, &pos) != 1 || pos == 0)
+    {
+        printf("Usage: set $REGISTER = VALUE\n");
+        return;
+    }
+
+    /* Extract register value */
+    errno = 0;
+
+    value = strtoull(expression + pos, &end, 0);
+
+    if (!isdigit((unsigned char)expression[pos]) ||
+        end == expression + pos || errno != 0)
+    {
+        printf("MiniGDB: Invalid register value.\n");
+        return;
+    }
+
+    while (isspace((unsigned char)*end))
+        end++;
+
+    if (*end != '\0')
+    {
+        printf("MiniGDB: Invalid register value.\n");
+        return;
+    }
+
+    /* Read current CPU registers */
+    if (ptrace(PTRACE_GETREGS, pid, NULL, &regs) == -1)
+    {
+        perror("PTRACE_GETREGS");
+        return;
+    }
+
+    /* Identify the requested register */
+    if (strcmp(name, "rax") == 0)
+        reg = &regs.rax;
+
+    else if (strcmp(name, "rbx") == 0)
+        reg = &regs.rbx;
+
+    else if (strcmp(name, "rcx") == 0)
+        reg = &regs.rcx;
+
+    else if (strcmp(name, "rdx") == 0)
+        reg = &regs.rdx;
+
+    else if (strcmp(name, "rsi") == 0)
+        reg = &regs.rsi;
+
+    else if (strcmp(name, "rdi") == 0)
+        reg = &regs.rdi;
+
+    else
+    {
+        printf("MiniGDB: Unsupported register '%s'.\n", name);
+        return;
+    }
+
+    unsigned long long old_value = *reg;
+
+    /* Modify selected register */
+    *reg = value;
+
+    /* Write updated registers */
+    if (ptrace(PTRACE_SETREGS, pid, NULL, &regs) == -1)
+    {
+        perror("PTRACE_SETREGS");
+        return;
+    }
+
+    invalidate_frames();
+
+    printf("MiniGDB: $%s changed from 0x%llx to 0x%llx\n",
+           name, old_value, value);
+}
 void start_debugger(const char *program, char *args[])
 {
     int stop_signal;
     char command[512];
-int running = 1;
-int session_active = 1;
+    int running = 1;
+    int session_active = 1;
     pid_t pid = launch_program(program, args);
 
-    if (pid == -1) {
+    if (pid == -1) 
+    {
         printf("MiniGDB: Failed to launch program.\n");
         return;
     }
@@ -2608,37 +2928,62 @@ int session_active = 1;
 }
 
         command[strcspn(command, "\n")] = '\0';
+	expand_alias(command, sizeof(command));
 	if (!running &&
     strcmp(command, "run") != 0 &&
+    strcmp(command, "kill") != 0 &&
+    strcmp(command, "info breakpoints") != 0 &&
     strcmp(command, "help") != 0 &&
     strcmp(command, "quit") != 0)
 {
     printf("MiniGDB: No active process. Use 'run' to start the program.\n");
     continue;
 }
-	if (strcmp(command, "run") == 0)
+if (strcmp(command, "run") == 0)
 {
-    if (running) {
-        printf("MiniGDB: Program is already running.\n");
+    if (running)
+    {
+        printf("MiniGDB: Restarting active process...\n");
+
+        if (terminate_target(pid) == -1)
+            continue;
+
+        running = 0;
     }
-    else {
-        printf("MiniGDB: Starting program again...\n");
 
+    memset(&temp_bp, 0, sizeof(temp_bp));
+    invalidate_frames();
 
-        pid = launch_program(program, args);
+    pid = launch_program(program, args);
 
-        if (pid == -1) {
-            printf("MiniGDB: Failed to restart program.\n");
-            session_active = 0;
-        }
-        else {
-            running = 1;
-            printf("MiniGDB: Debugging process %d\n", pid);
-		reinstall_breakpoints(pid, program);
+    if (pid == -1)
+    {
+        printf("MiniGDB: Failed to restart program.\n");
+        running = 0;
+    }
+    else
+    {
+        running = 1;
+
+        printf("MiniGDB: Debugging process %d\n", pid);
+
+        reinstall_breakpoints(pid, program);
+    }
+}
+else if (strcmp(command, "kill") == 0)
+{
+    if (!running)
+    {
+        printf("MiniGDB: No active process.\n");
+    }
+    else
+    {
+        if (terminate_target(pid) == 0)
+        {
+            running = 0;
         }
     }
 }
-	
 else if (strcmp(command, "step") == 0) {
     int r = source_step_command(program, pid);
     if (r == 0) { running = 0; mark_breakpoints_uninstalled(); }
@@ -2732,7 +3077,45 @@ else if (strcmp(command, "nexti") == 0)
         dwarf_print_expression(program, pid, command + 6);
 	}
 
-	
+else if (strncmp(command, "set var ", 8) == 0)
+{
+    dwarf_set_variable(program, pid, command + 8);
+}
+else if (strncmp(command, "set $", 5) == 0)
+{
+    set_register(pid, command + 4);
+}
+
+else if (strncmp(command, "display ", 8) == 0)
+{
+    add_display(program, pid, command + 8);
+}
+
+else if (strcmp(command, "display") == 0)
+{
+    show_displays(program, pid);
+}
+
+else if (strcmp(command, "info display") == 0)
+{
+    info_display();
+}
+
+else if (strncmp(command, "undisplay ", 10) == 0)
+{
+    char *end;
+    long number = strtol(command + 10, &end, 10);
+
+    if (end == command + 10 || *end != '\0' ||
+        number < 1 || number > MAX_DISPLAYS)
+    {
+        printf("Usage: undisplay NUMBER\n");
+    }
+    else
+    {
+        remove_display((int)number);
+    }
+}
 else if (strncmp(command, "disassemble", 11) == 0 &&
          (command[11] == '\0' || command[11] == ' '))
 {
@@ -2797,6 +3180,37 @@ else if (strcmp(command, "frame") == 0)
     else {
         printf("Currently selected frame: #%d\n",
                selected_frame);
+    }
+}
+else if (strcmp(command, "up") == 0)
+{
+    if (frames_pid != pid || selected_frame < 0)
+    {
+        printf("MiniGDB: Run 'bt' first.\n");
+    }
+    else if (selected_frame + 1 >= debug_frame_count)
+    {
+        printf("MiniGDB: Already at the oldest frame.\n");
+    }
+    else
+    {
+        select_frame(pid, selected_frame + 1);
+    }
+}
+
+else if (strcmp(command, "down") == 0)
+{
+    if (frames_pid != pid || selected_frame < 0)
+    {
+        printf("MiniGDB: Run 'bt' first.\n");
+    }
+    else if (selected_frame == 0)
+    {
+        printf("MiniGDB: Already at the newest frame.\n");
+    }
+    else
+    {
+        select_frame(pid, selected_frame - 1);
     }
 }
 
@@ -2893,53 +3307,69 @@ else if (strncmp(command, "enable ", 7) == 0)
     }
 }
 
-	
-else if (strncmp(command, "break ", 6) == 0 &&
-         strrchr(command + 6, ':') != NULL &&
-         isdigit((unsigned char)strrchr(command + 6, ':')[1]))
+else if (strncmp(command, "break ", 6) == 0 ||
+         strncmp(command, "tbreak ", 7) == 0)
 {
-    set_source_breakpoint(program, pid, command + 6);
-}
-else if (strncmp(command, "break ", 6) == 0)
-{
-    char *argument = command + 6;
+    int temporary = (command[0] == 't');
+
+    char *argument = command +
+                     (temporary ? 7 : 6);
+
     char *end;
+    unsigned long long address;
 
-    errno = 0;
+    /* Source-line breakpoint */
+    char *colon = strrchr(argument, ':');
 
-    // First check whether the argument is a hexadecimal address
-    unsigned long long address =
-        strtoull(argument, &end, 16);
-
-    while (*end == ' ' || *end == '\t')
-        end++;
-
-    if (end != argument && *end == '\0' && errno == 0)
+    if (colon != NULL &&
+        isdigit((unsigned char)colon[1]))
     {
-        // Numeric address
-        set_breakpoint(pid, address,NULL);
+        set_source_breakpoint(program, pid,
+                              argument, temporary);
     }
     else
     {
-        // Treat argument as an ELF function symbol
-        unsigned long long symbol_address;
-        unsigned long long load_bias;
+        errno = 0;
 
-        if (find_elf_symbol(program, argument,
-                            &symbol_address) == 0)
+        address = strtoull(argument, &end, 16);
+
+        while (*end == ' ' || *end == '\t')
+            end++;
+
+        /* Address breakpoint */
+        if (isdigit((unsigned char)argument[0]) &&
+            end != argument &&
+            *end == '\0' &&
+            errno == 0)
         {
-            if (get_load_bias(pid, &load_bias) == 0)
+            set_breakpoint(pid, address, NULL,
+                           temporary);
+        }
+        else
+        {
+            /* Function breakpoint */
+            unsigned long long symbol_address;
+            unsigned long long load_bias;
+
+            if (find_elf_symbol(program, argument,
+                                &symbol_address) == 0)
             {
-                address = load_bias + symbol_address;
+                if (get_load_bias(pid, &load_bias) == 0)
+                {
+                    address = load_bias + symbol_address;
 
-                printf("MiniGDB: Symbol '%s' resolved to 0x%llx\n",
-                       argument, address);
+                    printf("MiniGDB: Symbol '%s' "
+                           "resolved to 0x%llx\n",
+                           argument, address);
 
-                set_breakpoint(pid, address,argument);
+                    set_breakpoint(pid, address,
+                                   argument, temporary);
+                }
             }
         }
     }
-}
+}	
+
 	
 	else if (strcmp(command, "quit") == 0) {
 
@@ -2999,14 +3429,61 @@ printf("info functions      - List executable function symbols\n");
 printf("frame              - Show selected frame number\n");
 printf("info frame         - Display selected frame information\n");
 printf("info stack         - Display stack frame chain\n");
+printf("set var NAME = VALUE - Modify an integer variable\n");
+printf("display EXPR - Automatically display expression\n");
+printf("display      - Show registered expression values\n");
+printf("info display - List display expressions\n");
+printf("undisplay N  - Remove display number N\n");
+printf("tbreak SYMBOL/ADDRESS/FILE:LINE - Temporary breakpoint\n");
+printf("set $REG = VALUE - Modify CPU register value\n");
 	printf("help       - Display commands\n");
             printf("quit       - Exit debugger\n");
-        }
-
-
+        
+	printf("\nShort Command Aliases:\n");
+printf("b      - break\n");
+printf("c      - continue\n");
+printf("r      - run\n");
+printf("s      - step\n");
+printf("n      - next\n");
+printf("si     - stepi\n");
+printf("ni     - nexti\n");
+printf("fin    - finish\n");
+printf("p      - print\n");
+printf("l      - list\n");
+printf("d      - delete\n");
+printf("i b    - info breakpoints\n");
+printf("i r    - info registers\n");
+printf("i lo   - info locals\n");
+printf("i args - info args\n");
+printf("disas  - disassemble\n");
+printf("f      - frame\n");
+printf("up         - Select caller stack frame\n");
+printf("down       - Select callee stack frame\n");
+printf("run        - Start or restart target program\n");
+printf("kill       - Terminate target without exiting debugger\n");
+printf("h      - help\n");
+printf("q      - quit\n");
+	}
         else {
             printf("Unknown command. Type 'help'.\n");
         }
+/* Automatically display expressions after execution */
+if (running &&
+    (strcmp(command, "continue") == 0 ||
+     strcmp(command, "step") == 0 ||
+     strcmp(command, "next") == 0 ||
+     strcmp(command, "stepi") == 0 ||
+     strcmp(command, "nexti") == 0 ||
+     strcmp(command, "finish") == 0))
+{
+    struct user_regs_struct regs;
+
+    /* Verify that the target is available and stopped. */
+    if (ptrace(PTRACE_GETREGS, pid, NULL, &regs) != -1)
+    {
+        show_displays(program, pid);
+    }
+}
     }
 	cleanup_breakpoints(pid, 0);
     printf("MiniGDB: Debugging session ended.\n");
